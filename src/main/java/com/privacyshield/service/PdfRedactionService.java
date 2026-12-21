@@ -1,5 +1,6 @@
 package com.privacyshield.service;
 
+import com.privacyshield.service.RedactionBoxFinder.RedactionBox;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
@@ -7,13 +8,27 @@ import org.apache.pdfbox.pdmodel.PDPageContentStream;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.apache.pdfbox.pdmodel.font.PDType1Font;
 import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
+import org.apache.pdfbox.pdmodel.graphics.image.LosslessFactory;
+import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
+import org.apache.pdfbox.rendering.ImageType;
+import org.apache.pdfbox.rendering.PDFRenderer;
 import org.apache.pdfbox.text.PDFTextStripper;
 import org.springframework.stereotype.Service;
 
+import java.awt.Color;
+import java.awt.Font;
+import java.awt.FontMetrics;
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
+import java.awt.geom.Rectangle2D;
+import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.regex.Pattern;
 
 @Service
 public class PdfRedactionService {
@@ -23,6 +38,103 @@ public class PdfRedactionService {
             PDFTextStripper stripper = new PDFTextStripper();
             return stripper.getText(document);
         }
+    }
+
+    public byte[] redactPdfPreservingLayout(byte[] inputPdfBytes, List<String> customKeywords) throws IOException {
+        float dpi = 200f;
+        float scale = dpi / 72f;
+        List<Pattern> patterns = buildPatterns(customKeywords);
+
+        try (PDDocument original = Loader.loadPDF(inputPdfBytes);
+             PDDocument output = new PDDocument();
+             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+
+            RedactionBoxFinder finder = new RedactionBoxFinder(patterns);
+            finder.getText(original);
+            Map<Integer, List<RedactionBox>> boxesByPage = finder.getBoxesByPage();
+
+            PDFRenderer renderer = new PDFRenderer(original);
+
+            for (int pageIndex = 0; pageIndex < original.getNumberOfPages(); pageIndex++) {
+                BufferedImage pageImage = renderer.renderImageWithDPI(pageIndex, dpi, ImageType.RGB);
+                Graphics2D g2d = pageImage.createGraphics();
+                g2d.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+
+                List<RedactionBox> boxes = boxesByPage.getOrDefault(pageIndex, Collections.emptyList());
+                for (RedactionBox item : boxes) {
+                    Rectangle2D box = item.rect();
+                    int x = (int) Math.floor(box.getX() * scale);
+                    int y = (int) Math.floor(box.getY() * scale);
+                    int w = (int) Math.ceil(box.getWidth() * scale);
+                    int h = (int) Math.ceil(box.getHeight() * scale);
+
+                    g2d.setColor(Color.WHITE);
+                    g2d.fillRect(x, y, w, h);
+
+                    String masked = maskWithAsterisks(item.matchedText());
+                    int fontPx = Math.max(8, Math.round(h * 0.9f));
+                    Font font = new Font("SansSerif", Font.PLAIN, fontPx);
+                    g2d.setFont(font);
+                    FontMetrics fm = g2d.getFontMetrics();
+
+                    while (fm.stringWidth(masked) > w && fontPx > 7) {
+                        fontPx--;
+                        font = new Font("SansSerif", Font.PLAIN, fontPx);
+                        g2d.setFont(font);
+                        fm = g2d.getFontMetrics();
+                    }
+
+                    g2d.setColor(Color.BLACK);
+                    int textX = x + 1;
+                    int textY = y + (h + fm.getAscent() - fm.getDescent()) / 2;
+                    g2d.drawString(masked, textX, textY);
+                }
+                g2d.dispose();
+
+                PDRectangle originalSize = original.getPage(pageIndex).getMediaBox();
+                PDPage newPage = new PDPage(originalSize);
+                output.addPage(newPage);
+
+                PDImageXObject pdImage = LosslessFactory.createFromImage(output, pageImage);
+                try (PDPageContentStream cs = new PDPageContentStream(output, newPage)) {
+                    cs.drawImage(pdImage, 0, 0, originalSize.getWidth(), originalSize.getHeight());
+                }
+            }
+
+            output.save(baos);
+            return baos.toByteArray();
+        }
+    }
+
+    private String maskWithAsterisks(String value) {
+        if (value == null || value.isBlank()) return "****";
+        String trimmed = value.trim();
+        if (trimmed.length() <= 4) {
+            return "*".repeat(trimmed.length());
+        }
+        String start = trimmed.substring(0, 2);
+        String end = trimmed.substring(trimmed.length() - 2);
+        return start + "*".repeat(trimmed.length() - 4) + end;
+    }
+
+    private List<Pattern> buildPatterns(List<String> customKeywords) {
+        List<Pattern> patterns = new ArrayList<>(List.of(
+            Pattern.compile("[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}"),
+            Pattern.compile("(?:\\+91[-\\s]?)?[6-9]\\d{9}\\b"),
+            Pattern.compile("\\b[A-Z]{5}\\d{4}[A-Z]\\b"),
+            Pattern.compile("\\b\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}\\b"),
+            Pattern.compile("\\b\\d{2}[-/]\\d{2}[-/]\\d{4}\\b"),
+            Pattern.compile("https?://\\S+")
+        ));
+
+        if (customKeywords != null) {
+            for (String kw : customKeywords) {
+                if (kw != null && !kw.isBlank()) {
+                    patterns.add(Pattern.compile(Pattern.quote(kw.trim()), Pattern.CASE_INSENSITIVE));
+                }
+            }
+        }
+        return patterns;
     }
 
     public byte[] createCleanRedactedPdf(String redactedText) throws IOException {

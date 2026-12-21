@@ -89,11 +89,13 @@ public class PdfController {
             totalFindings += kwCount;
         }
 
-        byte[] cleanPdf = pdfRedactionService.createCleanRedactedPdf(redactedText);
+        String originalFileName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "document.pdf";
+        byte[] cleanPdf = originalFileName.toLowerCase().endsWith(".pdf")
+                ? pdfRedactionService.redactPdfPreservingLayout(file.getBytes(), customKeywords)
+                : pdfRedactionService.createCleanRedactedPdf(redactedText);
 
-        // Save to Neon DB
         Scan scan = new Scan();
-        scan.setFileName(file.getOriginalFilename() != null ? file.getOriginalFilename() : "document.pdf");
+        scan.setFileName(originalFileName);
         scan.setFindingsCount(totalFindings);
         scan.setRiskScore(Math.min(100, totalFindings * 15));
         scan.setRiskLevel(totalFindings >= 5 ? "HIGH" : totalFindings >= 2 ? "MEDIUM" : "LOW");
