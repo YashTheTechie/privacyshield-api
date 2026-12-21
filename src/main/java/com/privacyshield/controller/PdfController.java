@@ -4,6 +4,7 @@ import com.privacyshield.entity.AuditLog;
 import com.privacyshield.entity.Scan;
 import com.privacyshield.repository.AuditRepository;
 import com.privacyshield.repository.ScanRepository;
+import com.privacyshield.service.OcrService;
 import com.privacyshield.service.PdfRedactionService;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -29,13 +30,16 @@ public class PdfController {
     );
 
     private final PdfRedactionService pdfRedactionService;
+    private final OcrService ocrService;
     private final ScanRepository scanRepository;
     private final AuditRepository auditRepository;
 
     public PdfController(PdfRedactionService pdfRedactionService,
+                         OcrService ocrService,
                          ScanRepository scanRepository,
                          AuditRepository auditRepository) {
         this.pdfRedactionService = pdfRedactionService;
+        this.ocrService = ocrService;
         this.scanRepository = scanRepository;
         this.auditRepository = auditRepository;
     }
@@ -55,12 +59,20 @@ public class PdfController {
         for (Map.Entry<String, Pattern> entry : PATTERNS.entrySet()) {
             String category = entry.getKey();
             Matcher matcher = entry.getValue().matcher(redactedText);
-            String replacement = "CATEGORY".equalsIgnoreCase(format) ? "[" + category + "]" : "[REDACTED]";
 
             int count = 0;
             StringBuffer sb = new StringBuffer();
             while (matcher.find()) {
                 count++;
+                String matched = matcher.group();
+                String replacement;
+                if ("PARTIAL".equalsIgnoreCase(format)) {
+                    replacement = maskPartial(category, matched);
+                } else if ("CATEGORY".equalsIgnoreCase(format)) {
+                    replacement = "[" + category + "]";
+                } else {
+                    replacement = "[REDACTED]";
+                }
                 matcher.appendReplacement(sb, Matcher.quoteReplacement(replacement));
             }
             matcher.appendTail(sb);
@@ -94,6 +106,11 @@ public class PdfController {
                 ? pdfRedactionService.redactPdfPreservingLayout(file.getBytes(), customKeywords)
                 : pdfRedactionService.createCleanRedactedPdf(redactedText);
 
+        String sha256 = pdfRedactionService.sha256Hex(cleanPdf);
+        String extractedAfter = pdfRedactionService.extractText(cleanPdf);
+        int leakedCount = countLeakedPatterns(extractedAfter);
+        boolean verifiedSafe = leakedCount == 0;
+
         Scan scan = new Scan();
         scan.setFileName(originalFileName);
         scan.setFindingsCount(totalFindings);
@@ -104,13 +121,38 @@ public class PdfController {
         auditRepository.save(new AuditLog(
                 saved,
                 "PDF_REDACTED_EXPORT",
-                "Format: " + format + ", Findings: " + counts
+                "Format: " + format + ", Findings: " + counts + ", VerifiedSafe: " + verifiedSafe + ", Leaked: " + leakedCount
         ));
 
         return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=redacted_" + scan.getFileName())
+                .header("Access-Control-Expose-Headers", "X-Output-SHA256, X-Verified-Safe, X-Leaked-Count")
+                .header("X-Output-SHA256", sha256)
+                .header("X-Verified-Safe", String.valueOf(verifiedSafe))
+                .header("X-Leaked-Count", String.valueOf(leakedCount))
                 .contentType(MediaType.APPLICATION_PDF)
                 .body(cleanPdf);
+    }
+
+    @PostMapping(value = "/detect-boxes", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ResponseEntity<List<Map<String, Object>>> detectBoxes(
+            @RequestParam("file") MultipartFile file,
+            @RequestParam(value = "customKeywords", required = false) List<String> customKeywords
+    ) throws IOException {
+        String name = file.getOriginalFilename() != null ? file.getOriginalFilename().toLowerCase() : "";
+        byte[] bytes = file.getBytes();
+
+        if (name.endsWith(".pdf")) {
+            List<Map<String, Object>> boxes = pdfRedactionService.detectNormalizedBoxes(bytes, customKeywords);
+            if (boxes.isEmpty()) {
+                boxes = ocrService.detectBoxesInScannedPdf(bytes);
+            }
+            return ResponseEntity.ok(boxes);
+        }
+        if (name.endsWith(".png") || name.endsWith(".jpg") || name.endsWith(".jpeg")) {
+            return ResponseEntity.ok(ocrService.detectBoxesInImage(bytes));
+        }
+        return ResponseEntity.ok(Collections.emptyList());
     }
 
     @PostMapping(value = "/manual-redact", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -120,12 +162,50 @@ public class PdfController {
     ) throws IOException {
         String originalFileName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "document.pdf";
         byte[] cleanPdf = pdfRedactionService.redactManualBoxes(file.getBytes(), originalFileName, boxesJson);
+        String sha256 = pdfRedactionService.sha256Hex(cleanPdf);
+
+        String extractedAfter = pdfRedactionService.extractText(cleanPdf);
+        int leakedCount = countLeakedPatterns(extractedAfter);
+        boolean verifiedSafe = leakedCount == 0 && extractedAfter.trim().isEmpty();
+
+        int boxCount = boxesJson == null ? 0 : Math.max(0, boxesJson.split("\\{").length - 1);
+        Scan scan = new Scan();
+        scan.setFileName(originalFileName);
+        scan.setFindingsCount(boxCount);
+        scan.setRiskScore(Math.min(100, boxCount * 15));
+        scan.setRiskLevel(boxCount >= 5 ? "HIGH" : boxCount >= 2 ? "MEDIUM" : "LOW");
+        Scan saved = scanRepository.save(scan);
+
+        auditRepository.save(new AuditLog(
+                saved,
+                "MANUAL_REDACTED_EXPORT",
+                "Boxes: " + boxCount + ", MetadataStripped: true, VerifiedSafe: " + verifiedSafe + ", SHA256: " + sha256
+        ));
 
         String baseName = originalFileName.replaceAll("\\.[^.]+$", "");
         return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=redacted_" + baseName + ".pdf")
+                .header("Access-Control-Expose-Headers", "X-Output-SHA256, X-Boxes-Applied, X-Verified-Safe, X-Leaked-Count")
+                .header("X-Output-SHA256", sha256)
+                .header("X-Boxes-Applied", String.valueOf(boxCount))
+                .header("X-Verified-Safe", String.valueOf(verifiedSafe))
+                .header("X-Leaked-Count", String.valueOf(leakedCount))
                 .contentType(MediaType.APPLICATION_PDF)
                 .body(cleanPdf);
+    }
+
+    @PostMapping(value = "/certificate")
+    public ResponseEntity<byte[]> downloadCertificate(
+            @RequestParam("fileName") String fileName,
+            @RequestParam("boxCount") int boxCount,
+            @RequestParam("sha256") String sha256
+    ) throws IOException {
+        byte[] cert = pdfRedactionService.createRedactionCertificatePdf(fileName, boxCount, sha256);
+        String baseName = fileName.replaceAll("\\.[^.]+$", "");
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=certificate_" + baseName + ".pdf")
+                .contentType(MediaType.APPLICATION_PDF)
+                .body(cert);
     }
 
     @PostMapping(value = "/verify-redaction", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -172,5 +252,44 @@ public class PdfController {
             return new String(file.getBytes(), StandardCharsets.UTF_8);
         }
         return pdfRedactionService.extractText(file.getBytes());
+    }
+
+    private int countLeakedPatterns(String text) {
+        if (text == null || text.isBlank()) return 0;
+        int leaked = 0;
+        for (Pattern pattern : PATTERNS.values()) {
+            Matcher m = pattern.matcher(text);
+            while (m.find()) leaked++;
+        }
+        return leaked;
+    }
+
+    private String maskPartial(String category, String value) {
+        if (value == null || value.isBlank()) return "[REDACTED]";
+
+        if ("EMAIL".equals(category)) {
+            int at = value.indexOf('@');
+            if (at <= 1) return "X***" + (at >= 0 ? value.substring(at) : "");
+            return value.charAt(0) + "***" + value.substring(at);
+        }
+
+        if ("PHONE".equals(category)) {
+            String digits = value.replaceAll("\\D", "");
+            if (digits.length() < 4) return "XXXXXX";
+            return "XXXXXX" + digits.substring(digits.length() - 4);
+        }
+
+        if ("AADHAAR".equals(category)) {
+            String digits = value.replaceAll("\\D", "");
+            if (digits.length() < 4) return "XXXX XXXX XXXX";
+            return "XXXX XXXX " + digits.substring(digits.length() - 4);
+        }
+
+        if ("PAN".equals(category)) {
+            if (value.length() < 4) return "XXXXX****X";
+            return "XXXXXX" + value.substring(value.length() - 4);
+        }
+
+        return "[REDACTED]";
     }
 }

@@ -1,8 +1,14 @@
 package com.privacyshield.service;
 
+import com.google.zxing.BarcodeFormat;
+import com.google.zxing.WriterException;
+import com.google.zxing.client.j2se.MatrixToImageWriter;
+import com.google.zxing.common.BitMatrix;
+import com.google.zxing.qrcode.QRCodeWriter;
 import com.privacyshield.service.RedactionBoxFinder.RedactionBox;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDDocumentInformation;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
@@ -23,10 +29,16 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 @Service
@@ -63,6 +75,10 @@ public class PdfRedactionService {
 
                 List<RedactionBox> boxes = boxesByPage.getOrDefault(pageIndex, Collections.emptyList());
                 for (RedactionBox item : boxes) {
+                    String matched = item.matchedText() == null ? "" : item.matchedText().trim();
+                    if (matched.matches("(?:\\d[ -]*?){13,16}") && !passesLuhn(matched)) continue;
+                    if (matched.matches("\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}") && !Verhoeff.isValidAadhaar(matched)) continue;
+
                     Rectangle2D box = item.rect();
                     int x = (int) Math.floor(box.getX() * scale);
                     int y = (int) Math.floor(box.getY() * scale);
@@ -82,6 +98,7 @@ public class PdfRedactionService {
                 }
             }
 
+            stripPdfMetadata(output);
             output.save(baos);
             return baos.toByteArray();
         }
@@ -129,9 +146,146 @@ public class PdfRedactionService {
                 }
             }
 
+            stripPdfMetadata(output);
             output.save(baos);
             return baos.toByteArray();
         }
+    }
+
+    public List<Map<String, Object>> detectNormalizedBoxes(byte[] pdfBytes, List<String> customKeywords) throws IOException {
+        List<Pattern> patterns = buildPatterns(customKeywords);
+        List<Map<String, Object>> result = new ArrayList<>();
+
+        try (PDDocument doc = Loader.loadPDF(pdfBytes)) {
+            RedactionBoxFinder finder = new RedactionBoxFinder(patterns);
+            finder.getText(doc);
+            Map<Integer, List<RedactionBox>> byPage = finder.getBoxesByPage();
+
+            for (int pageIndex = 0; pageIndex < doc.getNumberOfPages(); pageIndex++) {
+                PDRectangle mediaBox = doc.getPage(pageIndex).getMediaBox();
+                float pw = mediaBox.getWidth();
+                float ph = mediaBox.getHeight();
+
+                for (RedactionBox item : byPage.getOrDefault(pageIndex, Collections.emptyList())) {
+                    String matched = item.matchedText() == null ? "" : item.matchedText().trim();
+                    if (matched.matches("(?:\\d[ -]*?){13,16}") && !passesLuhn(matched)) continue;
+                    if (matched.matches("\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}") && !Verhoeff.isValidAadhaar(matched)) continue;
+
+                    Rectangle2D r = item.rect();
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("page", pageIndex);
+                    m.put("x", Math.max(0, r.getX() / pw));
+                    m.put("y", Math.max(0, r.getY() / ph));
+                    m.put("width", Math.min(1, r.getWidth() / pw));
+                    m.put("height", Math.min(1, r.getHeight() / ph));
+                    m.put("label", classifyMatch(matched));
+                    result.add(m);
+                }
+            }
+        }
+        return result;
+    }
+
+    public void stripPdfMetadata(PDDocument doc) {
+        PDDocumentInformation info = new PDDocumentInformation();
+        info.setTitle("Redacted Document");
+        info.setAuthor("");
+        info.setSubject("");
+        info.setKeywords("");
+        info.setCreator("PrivacyShield");
+        info.setProducer("PrivacyShield Sanitizer");
+        doc.setDocumentInformation(info);
+        doc.getDocumentCatalog().setMetadata(null);
+    }
+
+    public String sha256Hex(byte[] data) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(md.digest(data));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    public byte[] createRedactionCertificatePdf(String fileName, int boxCount, String sha256Hash) throws IOException {
+        String timestamp = Instant.now().toString();
+        String text = String.join("\n",
+            "PRIVACYSHIELD REDACTION CERTIFICATE",
+            "===================================",
+            "",
+            "Status           : SANITIZED & METADATA STRIPPED",
+            "Original File    : " + fileName,
+            "Regions Redacted : " + boxCount,
+            "Timestamp (UTC)  : " + timestamp,
+            "SHA-256 Digest   : " + sha256Hash,
+            "",
+            "Verification Notes:",
+            "- Pages were rasterized and flattened to remove underlying text streams.",
+            "- Document metadata (author, creator, timestamps, XMP) was stripped.",
+            "- EXIF/camera metadata is discarded when images are re-encoded.",
+            "- Scan the QR code below to inspect the SHA-256 digest and metadata."
+        );
+
+        String qrPayload = "PrivacyShield|File=" + fileName
+                + "|Boxes=" + boxCount
+                + "|Time=" + timestamp
+                + "|SHA256=" + sha256Hash;
+
+        byte[] pdf = createCleanRedactedPdf(text);
+        try (PDDocument doc = Loader.loadPDF(pdf);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+
+            PDPage page = doc.getPage(0);
+            BufferedImage qrImage = generateQrCodeImage(qrPayload, 180);
+            PDImageXObject pdQr = LosslessFactory.createFromImage(doc, qrImage);
+
+            try (PDPageContentStream cs = new PDPageContentStream(
+                    doc, page, PDPageContentStream.AppendMode.APPEND, true, true)) {
+                cs.drawImage(pdQr, 50f, 360f, 140f, 140f);
+            }
+
+            stripPdfMetadata(doc);
+            doc.save(out);
+            return out.toByteArray();
+        }
+    }
+
+    private BufferedImage generateQrCodeImage(String text, int size) throws IOException {
+        try {
+            QRCodeWriter writer = new QRCodeWriter();
+            BitMatrix matrix = writer.encode(text, BarcodeFormat.QR_CODE, size, size);
+            return MatrixToImageWriter.toBufferedImage(matrix);
+        } catch (WriterException e) {
+            throw new IOException("Failed to generate QR code for certificate", e);
+        }
+    }
+
+    public boolean passesLuhn(String candidate) {
+        String digits = candidate.replaceAll("\\D", "");
+        if (digits.length() < 13 || digits.length() > 19) return false;
+        int sum = 0;
+        boolean alt = false;
+        for (int i = digits.length() - 1; i >= 0; i--) {
+            int n = digits.charAt(i) - '0';
+            if (alt) {
+                n *= 2;
+                if (n > 9) n -= 9;
+            }
+            sum += n;
+            alt = !alt;
+        }
+        return sum % 10 == 0;
+    }
+
+    private String classifyMatch(String val) {
+        if (val.matches("[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}")) return "EMAIL";
+        if (val.matches("[a-zA-Z0-9.\\-_]{2,256}@[a-zA-Z]{2,64}")) return "UPI";
+        if (val.matches("\\b[A-Z]{4}0[A-Z0-9]{6}\\b")) return "IFSC";
+        if (val.matches("\\b[A-Z]{5}\\d{4}[A-Z]\\b")) return "PAN";
+        if (val.matches("\\b\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}\\b")) return "AADHAAR";
+        if (val.matches("(?:\\+91[-\\s]?)?[6-9]\\d{9}\\b")) return "PHONE";
+        if (val.matches("(?:\\d[ -]*?){13,16}")) return "CARD";
+        return "PII";
     }
 
     private void drawBlackBoxes(BufferedImage image, List<ManualBox> allBoxes, int pageIndex) {
@@ -158,7 +312,11 @@ public class PdfRedactionService {
             Pattern.compile("\\b[A-Z]{5}\\d{4}[A-Z]\\b"),
             Pattern.compile("\\b\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}\\b"),
             Pattern.compile("\\b\\d{2}[-/]\\d{2}[-/]\\d{4}\\b"),
-            Pattern.compile("https?://\\S+")
+            Pattern.compile("https?://\\S+"),
+            Pattern.compile("\\b[a-zA-Z0-9.\\-_]{2,256}@[a-zA-Z]{2,64}\\b"),
+            Pattern.compile("\\b[A-Z]{4}0[A-Z0-9]{6}\\b"),
+            Pattern.compile("\\b[A-PR-WYa-pr-wy][1-9]\\d\\s?\\d{4}[1-9]\\b"),
+            Pattern.compile("\\b(?:\\d[ -]*?){13,16}\\b")
         ));
 
         if (customKeywords != null) {
@@ -212,6 +370,7 @@ public class PdfRedactionService {
 
             content.endText();
             content.close();
+            stripPdfMetadata(document);
             document.save(out);
             return out.toByteArray();
         }
@@ -262,8 +421,7 @@ public class PdfRedactionService {
     private List<ManualBox> parseManualBoxes(String json) {
         List<ManualBox> list = new ArrayList<>();
         if (json == null || json.isBlank()) return list;
-        Pattern objPattern = Pattern.compile("\\{[^}]*\\}");
-        java.util.regex.Matcher om = objPattern.matcher(json);
+        Matcher om = Pattern.compile("\\{[^}]*\\}").matcher(json);
         while (om.find()) {
             String obj = om.group();
             int page = (int) extractJsonNumber(obj, "page");
@@ -277,8 +435,7 @@ public class PdfRedactionService {
     }
 
     private double extractJsonNumber(String obj, String key) {
-        Pattern p = Pattern.compile("\"" + key + "\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)");
-        java.util.regex.Matcher m = p.matcher(obj);
+        Matcher m = Pattern.compile("\"" + key + "\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)").matcher(obj);
         return m.find() ? Double.parseDouble(m.group(1)) : 0.0;
     }
 }
