@@ -113,6 +113,21 @@ public class PdfController {
                 .body(cleanPdf);
     }
 
+    @PostMapping(value = "/manual-redact", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ResponseEntity<byte[]> manualRedact(
+            @RequestParam("file") MultipartFile file,
+            @RequestParam("boxes") String boxesJson
+    ) throws IOException {
+        String originalFileName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "document.pdf";
+        byte[] cleanPdf = pdfRedactionService.redactManualBoxes(file.getBytes(), originalFileName, boxesJson);
+
+        String baseName = originalFileName.replaceAll("\\.[^.]+$", "");
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=redacted_" + baseName + ".pdf")
+                .contentType(MediaType.APPLICATION_PDF)
+                .body(cleanPdf);
+    }
+
     @PostMapping(value = "/verify-redaction", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<Map<String, Object>> verifyRedaction(
             @RequestParam("file") MultipartFile redactedPdf,

@@ -15,13 +15,12 @@ import org.apache.pdfbox.rendering.PDFRenderer;
 import org.apache.pdfbox.text.PDFTextStripper;
 import org.springframework.stereotype.Service;
 
+import javax.imageio.ImageIO;
 import java.awt.Color;
-import java.awt.Font;
-import java.awt.FontMetrics;
 import java.awt.Graphics2D;
-import java.awt.RenderingHints;
 import java.awt.geom.Rectangle2D;
 import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -32,6 +31,8 @@ import java.util.regex.Pattern;
 
 @Service
 public class PdfRedactionService {
+
+    public record ManualBox(int page, double x, double y, double width, double height) {}
 
     public String extractText(byte[] pdfBytes) throws IOException {
         try (PDDocument document = Loader.loadPDF(pdfBytes)) {
@@ -58,7 +59,7 @@ public class PdfRedactionService {
             for (int pageIndex = 0; pageIndex < original.getNumberOfPages(); pageIndex++) {
                 BufferedImage pageImage = renderer.renderImageWithDPI(pageIndex, dpi, ImageType.RGB);
                 Graphics2D g2d = pageImage.createGraphics();
-                g2d.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+                g2d.setColor(Color.BLACK);
 
                 List<RedactionBox> boxes = boxesByPage.getOrDefault(pageIndex, Collections.emptyList());
                 for (RedactionBox item : boxes) {
@@ -67,27 +68,7 @@ public class PdfRedactionService {
                     int y = (int) Math.floor(box.getY() * scale);
                     int w = (int) Math.ceil(box.getWidth() * scale);
                     int h = (int) Math.ceil(box.getHeight() * scale);
-
-                    g2d.setColor(Color.WHITE);
                     g2d.fillRect(x, y, w, h);
-
-                    String masked = maskWithAsterisks(item.matchedText());
-                    int fontPx = Math.max(8, Math.round(h * 0.9f));
-                    Font font = new Font("SansSerif", Font.PLAIN, fontPx);
-                    g2d.setFont(font);
-                    FontMetrics fm = g2d.getFontMetrics();
-
-                    while (fm.stringWidth(masked) > w && fontPx > 7) {
-                        fontPx--;
-                        font = new Font("SansSerif", Font.PLAIN, fontPx);
-                        g2d.setFont(font);
-                        fm = g2d.getFontMetrics();
-                    }
-
-                    g2d.setColor(Color.BLACK);
-                    int textX = x + 1;
-                    int textY = y + (h + fm.getAscent() - fm.getDescent()) / 2;
-                    g2d.drawString(masked, textX, textY);
                 }
                 g2d.dispose();
 
@@ -106,15 +87,68 @@ public class PdfRedactionService {
         }
     }
 
-    private String maskWithAsterisks(String value) {
-        if (value == null || value.isBlank()) return "****";
-        String trimmed = value.trim();
-        if (trimmed.length() <= 4) {
-            return "*".repeat(trimmed.length());
+    public byte[] redactManualBoxes(byte[] fileBytes, String fileName, String boxesJson) throws IOException {
+        List<ManualBox> allBoxes = parseManualBoxes(boxesJson);
+        boolean isPdf = fileName != null && fileName.toLowerCase().endsWith(".pdf");
+
+        try (PDDocument output = new PDDocument();
+             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+
+            if (isPdf) {
+                float dpi = 200f;
+                try (PDDocument original = Loader.loadPDF(fileBytes)) {
+                    PDFRenderer renderer = new PDFRenderer(original);
+                    for (int pageIndex = 0; pageIndex < original.getNumberOfPages(); pageIndex++) {
+                        BufferedImage pageImage = renderer.renderImageWithDPI(pageIndex, dpi, ImageType.RGB);
+                        drawBlackBoxes(pageImage, allBoxes, pageIndex);
+
+                        PDRectangle originalSize = original.getPage(pageIndex).getMediaBox();
+                        PDPage newPage = new PDPage(originalSize);
+                        output.addPage(newPage);
+
+                        PDImageXObject pdImage = LosslessFactory.createFromImage(output, pageImage);
+                        try (PDPageContentStream cs = new PDPageContentStream(output, newPage)) {
+                            cs.drawImage(pdImage, 0, 0, originalSize.getWidth(), originalSize.getHeight());
+                        }
+                    }
+                }
+            } else {
+                BufferedImage image = ImageIO.read(new ByteArrayInputStream(fileBytes));
+                if (image == null) {
+                    throw new IOException("Unsupported image format. Please upload PNG or JPG.");
+                }
+                drawBlackBoxes(image, allBoxes, 0);
+
+                PDRectangle pageSize = new PDRectangle(image.getWidth(), image.getHeight());
+                PDPage newPage = new PDPage(pageSize);
+                output.addPage(newPage);
+
+                PDImageXObject pdImage = LosslessFactory.createFromImage(output, image);
+                try (PDPageContentStream cs = new PDPageContentStream(output, newPage)) {
+                    cs.drawImage(pdImage, 0, 0, pageSize.getWidth(), pageSize.getHeight());
+                }
+            }
+
+            output.save(baos);
+            return baos.toByteArray();
         }
-        String start = trimmed.substring(0, 2);
-        String end = trimmed.substring(trimmed.length() - 2);
-        return start + "*".repeat(trimmed.length() - 4) + end;
+    }
+
+    private void drawBlackBoxes(BufferedImage image, List<ManualBox> allBoxes, int pageIndex) {
+        Graphics2D g2d = image.createGraphics();
+        g2d.setColor(Color.BLACK);
+        int imgW = image.getWidth();
+        int imgH = image.getHeight();
+
+        for (ManualBox b : allBoxes) {
+            if (b.page() != pageIndex) continue;
+            int x = (int) Math.round(b.x() * imgW);
+            int y = (int) Math.round(b.y() * imgH);
+            int w = (int) Math.round(b.width() * imgW);
+            int h = (int) Math.round(b.height() * imgH);
+            g2d.fillRect(x, y, w, h);
+        }
+        g2d.dispose();
     }
 
     private List<Pattern> buildPatterns(List<String> customKeywords) {
@@ -223,5 +257,28 @@ public class PdfRedactionService {
             }
         }
         return result;
+    }
+
+    private List<ManualBox> parseManualBoxes(String json) {
+        List<ManualBox> list = new ArrayList<>();
+        if (json == null || json.isBlank()) return list;
+        Pattern objPattern = Pattern.compile("\\{[^}]*\\}");
+        java.util.regex.Matcher om = objPattern.matcher(json);
+        while (om.find()) {
+            String obj = om.group();
+            int page = (int) extractJsonNumber(obj, "page");
+            double x = extractJsonNumber(obj, "x");
+            double y = extractJsonNumber(obj, "y");
+            double width = extractJsonNumber(obj, "width");
+            double height = extractJsonNumber(obj, "height");
+            list.add(new ManualBox(page, x, y, width, height));
+        }
+        return list;
+    }
+
+    private double extractJsonNumber(String obj, String key) {
+        Pattern p = Pattern.compile("\"" + key + "\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)");
+        java.util.regex.Matcher m = p.matcher(obj);
+        return m.find() ? Double.parseDouble(m.group(1)) : 0.0;
     }
 }
