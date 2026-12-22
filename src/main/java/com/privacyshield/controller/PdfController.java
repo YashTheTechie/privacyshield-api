@@ -60,7 +60,8 @@ public class PdfController {
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "format", defaultValue = "REDACTED") String format,
             @RequestParam(value = "customKeywords", required = false) List<String> customKeywords,
-            @RequestParam(value = "excludedTypes", required = false) List<String> excludedTypes
+            @RequestParam(value = "excludedTypes", required = false) List<String> excludedTypes,
+            @RequestHeader(value = "X-Session-Id", required = false) String sessionId
     ) throws IOException {
 
         Set<String> excluded = new HashSet<>();
@@ -154,6 +155,7 @@ public class PdfController {
         boolean verifiedSafe = leakedCount == 0;
 
         Scan scan = new Scan();
+        scan.setSessionId(resolveSessionId(sessionId));
         scan.setFileName(originalFileName);
         scan.setFindingsCount(totalFindings);
         scan.setRiskScore(Math.min(100, totalFindings * 15));
@@ -200,7 +202,8 @@ public class PdfController {
     @PostMapping(value = "/manual-redact", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<byte[]> manualRedact(
             @RequestParam("file") MultipartFile file,
-            @RequestParam("boxes") String boxesJson
+            @RequestParam("boxes") String boxesJson,
+            @RequestHeader(value = "X-Session-Id", required = false) String sessionId
     ) throws IOException {
         String originalFileName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "document.pdf";
         byte[] cleanPdf = pdfRedactionService.redactManualBoxes(file.getBytes(), originalFileName, boxesJson);
@@ -212,6 +215,7 @@ public class PdfController {
 
         int boxCount = boxesJson == null ? 0 : Math.max(0, boxesJson.split("\\{").length - 1);
         Scan scan = new Scan();
+        scan.setSessionId(resolveSessionId(sessionId));
         scan.setFileName(originalFileName);
         scan.setFindingsCount(boxCount);
         scan.setRiskScore(Math.min(100, boxCount * 15));
@@ -287,6 +291,10 @@ public class PdfController {
             reports.add(report);
         }
         return ResponseEntity.ok(reports);
+    }
+
+    private String resolveSessionId(String sessionId) {
+        return (sessionId == null || sessionId.isBlank()) ? "anonymous" : sessionId.trim();
     }
 
     private String extractAnyText(MultipartFile file) throws IOException {

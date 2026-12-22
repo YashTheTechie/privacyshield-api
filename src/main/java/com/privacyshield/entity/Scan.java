@@ -16,6 +16,9 @@ public class Scan {
     private User user;
 
     @Column(nullable = false)
+    private String sessionId;
+
+    @Column(nullable = false)
     private String fileName;
 
     @Column(nullable = false)
@@ -32,6 +35,8 @@ public class Scan {
     public Long getId() { return id; }
     public User getUser() { return user; }
     public void setUser(User user) { this.user = user; }
+    public String getSessionId() { return sessionId; }
+    public void setSessionId(String sessionId) { this.sessionId = sessionId; }
     public String getFileName() { return fileName; }
     public void setFileName(String fileName) { this.fileName = fileName; }
     public String getRiskLevel() { return riskLevel; }
