@@ -48,8 +48,18 @@ public class PdfController {
     public ResponseEntity<byte[]> redactAndExportPdf(
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "format", defaultValue = "REDACTED") String format,
-            @RequestParam(value = "customKeywords", required = false) List<String> customKeywords
+            @RequestParam(value = "customKeywords", required = false) List<String> customKeywords,
+            @RequestParam(value = "excludedTypes", required = false) List<String> excludedTypes
     ) throws IOException {
+
+        Set<String> excluded = new HashSet<>();
+        if (excludedTypes != null) {
+            for (String type : excludedTypes) {
+                if (type != null && !type.isBlank()) {
+                    excluded.add(type.trim().toUpperCase(Locale.ROOT));
+                }
+            }
+        }
 
         String originalText = extractAnyText(file);
         Map<String, Integer> counts = new LinkedHashMap<>();
@@ -58,8 +68,12 @@ public class PdfController {
         int totalFindings = 0;
         for (Map.Entry<String, Pattern> entry : PATTERNS.entrySet()) {
             String category = entry.getKey();
-            Matcher matcher = entry.getValue().matcher(redactedText);
+            if (excluded.contains(category)) {
+                counts.put(category, 0);
+                continue;
+            }
 
+            Matcher matcher = entry.getValue().matcher(redactedText);
             int count = 0;
             StringBuffer sb = new StringBuffer();
             while (matcher.find()) {
@@ -81,7 +95,7 @@ public class PdfController {
             totalFindings += count;
         }
 
-        if (customKeywords != null) {
+        if (customKeywords != null && !excluded.contains("KEYWORD")) {
             int kwCount = 0;
             for (String kw : customKeywords) {
                 if (kw != null && !kw.isBlank()) {
@@ -102,13 +116,14 @@ public class PdfController {
         }
 
         String originalFileName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "document.pdf";
+        List<String> activeKeywords = excluded.contains("KEYWORD") ? Collections.emptyList() : customKeywords;
         byte[] cleanPdf = originalFileName.toLowerCase().endsWith(".pdf")
-                ? pdfRedactionService.redactPdfPreservingLayout(file.getBytes(), customKeywords)
+                ? pdfRedactionService.redactPdfPreservingLayout(file.getBytes(), activeKeywords, excluded)
                 : pdfRedactionService.createCleanRedactedPdf(redactedText);
 
         String sha256 = pdfRedactionService.sha256Hex(cleanPdf);
         String extractedAfter = pdfRedactionService.extractText(cleanPdf);
-        int leakedCount = countLeakedPatterns(extractedAfter);
+        int leakedCount = countLeakedPatterns(extractedAfter, excluded);
         boolean verifiedSafe = leakedCount == 0;
 
         Scan scan = new Scan();
@@ -121,7 +136,7 @@ public class PdfController {
         auditRepository.save(new AuditLog(
                 saved,
                 "PDF_REDACTED_EXPORT",
-                "Format: " + format + ", Findings: " + counts + ", VerifiedSafe: " + verifiedSafe + ", Leaked: " + leakedCount
+                "Format: " + format + ", Findings: " + counts + ", Excluded: " + excluded + ", VerifiedSafe: " + verifiedSafe + ", Leaked: " + leakedCount
         ));
 
         return ResponseEntity.ok()
@@ -165,7 +180,7 @@ public class PdfController {
         String sha256 = pdfRedactionService.sha256Hex(cleanPdf);
 
         String extractedAfter = pdfRedactionService.extractText(cleanPdf);
-        int leakedCount = countLeakedPatterns(extractedAfter);
+        int leakedCount = countLeakedPatterns(extractedAfter, Collections.emptySet());
         boolean verifiedSafe = leakedCount == 0 && extractedAfter.trim().isEmpty();
 
         int boxCount = boxesJson == null ? 0 : Math.max(0, boxesJson.split("\\{").length - 1);
@@ -254,11 +269,12 @@ public class PdfController {
         return pdfRedactionService.extractText(file.getBytes());
     }
 
-    private int countLeakedPatterns(String text) {
+    private int countLeakedPatterns(String text, Set<String> excluded) {
         if (text == null || text.isBlank()) return 0;
         int leaked = 0;
-        for (Pattern pattern : PATTERNS.values()) {
-            Matcher m = pattern.matcher(text);
+        for (Map.Entry<String, Pattern> entry : PATTERNS.entrySet()) {
+            if (excluded.contains(entry.getKey())) continue;
+            Matcher m = entry.getValue().matcher(text);
             while (m.find()) leaked++;
         }
         return leaked;

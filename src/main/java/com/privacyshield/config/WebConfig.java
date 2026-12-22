@@ -15,8 +15,9 @@ public class WebConfig implements WebMvcConfigurer {
                 .allowedHeaders("*")
                 .exposedHeaders(
                         "Content-Disposition",
-                        "X-Redacted-Count",
-                        "X-Verified-Clean",
+                        "X-Output-SHA256",
+                        "X-Boxes-Applied",
+                        "X-Verified-Safe",
                         "X-Leaked-Count"
                 );
     }

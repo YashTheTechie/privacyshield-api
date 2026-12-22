@@ -34,10 +34,13 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -54,9 +57,23 @@ public class PdfRedactionService {
     }
 
     public byte[] redactPdfPreservingLayout(byte[] inputPdfBytes, List<String> customKeywords) throws IOException {
+        return redactPdfPreservingLayout(inputPdfBytes, customKeywords, Collections.emptySet());
+    }
+
+    public byte[] redactPdfPreservingLayout(byte[] inputPdfBytes, List<String> customKeywords, Set<String> excludedTypes) throws IOException {
         float dpi = 200f;
         float scale = dpi / 72f;
-        List<Pattern> patterns = buildPatterns(customKeywords);
+
+        Set<String> excluded = new HashSet<>();
+        if (excludedTypes != null) {
+            for (String type : excludedTypes) {
+                if (type != null && !type.isBlank()) {
+                    excluded.add(type.trim().toUpperCase(Locale.ROOT));
+                }
+            }
+        }
+
+        List<Pattern> patterns = buildPatterns(customKeywords, excluded);
 
         try (PDDocument original = Loader.loadPDF(inputPdfBytes);
              PDDocument output = new PDDocument();
@@ -78,6 +95,7 @@ public class PdfRedactionService {
                     String matched = item.matchedText() == null ? "" : item.matchedText().trim();
                     if (matched.matches("(?:\\d[ -]*?){13,16}") && !passesLuhn(matched)) continue;
                     if (matched.matches("\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}") && !Verhoeff.isValidAadhaar(matched)) continue;
+                    if (excluded.contains(classifyMatch(matched))) continue;
 
                     Rectangle2D box = item.rect();
                     int x = (int) Math.floor(box.getX() * scale);
@@ -153,7 +171,7 @@ public class PdfRedactionService {
     }
 
     public List<Map<String, Object>> detectNormalizedBoxes(byte[] pdfBytes, List<String> customKeywords) throws IOException {
-        List<Pattern> patterns = buildPatterns(customKeywords);
+        List<Pattern> patterns = buildPatterns(customKeywords, Collections.emptySet());
         List<Map<String, Object>> result = new ArrayList<>();
 
         try (PDDocument doc = Loader.loadPDF(pdfBytes)) {
@@ -305,21 +323,28 @@ public class PdfRedactionService {
         g2d.dispose();
     }
 
-    private List<Pattern> buildPatterns(List<String> customKeywords) {
-        List<Pattern> patterns = new ArrayList<>(List.of(
-            Pattern.compile("[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}"),
-            Pattern.compile("(?:\\+91[-\\s]?)?[6-9]\\d{9}\\b"),
-            Pattern.compile("\\b[A-Z]{5}\\d{4}[A-Z]\\b"),
-            Pattern.compile("\\b\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}\\b"),
-            Pattern.compile("\\b\\d{2}[-/]\\d{2}[-/]\\d{4}\\b"),
-            Pattern.compile("https?://\\S+"),
-            Pattern.compile("\\b[a-zA-Z0-9.\\-_]{2,256}@[a-zA-Z]{2,64}\\b"),
-            Pattern.compile("\\b[A-Z]{4}0[A-Z0-9]{6}\\b"),
-            Pattern.compile("\\b[A-PR-WYa-pr-wy][1-9]\\d\\s?\\d{4}[1-9]\\b"),
-            Pattern.compile("\\b(?:\\d[ -]*?){13,16}\\b")
-        ));
+    private List<Pattern> buildPatterns(List<String> customKeywords, Set<String> excludedTypes) {
+        Set<String> excluded = excludedTypes == null ? Collections.emptySet() : excludedTypes;
+        Map<String, Pattern> categorized = new LinkedHashMap<>();
+        categorized.put("EMAIL", Pattern.compile("[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}"));
+        categorized.put("PHONE", Pattern.compile("(?:\\+91[-\\s]?)?[6-9]\\d{9}\\b"));
+        categorized.put("PAN", Pattern.compile("\\b[A-Z]{5}\\d{4}[A-Z]\\b"));
+        categorized.put("AADHAAR", Pattern.compile("\\b\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}\\b"));
+        categorized.put("DOB", Pattern.compile("\\b\\d{2}[-/]\\d{2}[-/]\\d{4}\\b"));
+        categorized.put("URL", Pattern.compile("https?://\\S+"));
+        categorized.put("UPI", Pattern.compile("\\b[a-zA-Z0-9.\\-_]{2,256}@[a-zA-Z]{2,64}\\b"));
+        categorized.put("IFSC", Pattern.compile("\\b[A-Z]{4}0[A-Z0-9]{6}\\b"));
+        categorized.put("PASSPORT", Pattern.compile("\\b[A-PR-WYa-pr-wy][1-9]\\d\\s?\\d{4}[1-9]\\b"));
+        categorized.put("CARD", Pattern.compile("\\b(?:\\d[ -]*?){13,16}\\b"));
 
-        if (customKeywords != null) {
+        List<Pattern> patterns = new ArrayList<>();
+        for (Map.Entry<String, Pattern> entry : categorized.entrySet()) {
+            if (!excluded.contains(entry.getKey())) {
+                patterns.add(entry.getValue());
+            }
+        }
+
+        if (customKeywords != null && !excluded.contains("KEYWORD")) {
             for (String kw : customKeywords) {
                 if (kw != null && !kw.isBlank()) {
                     patterns.add(Pattern.compile(Pattern.quote(kw.trim()), Pattern.CASE_INSENSITIVE));

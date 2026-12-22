@@ -39,12 +39,20 @@ public class OcrService {
 
     private ITesseract createTesseract() {
         Tesseract tesseract = new Tesseract();
+        String envTessData = System.getenv("TESSDATA_PREFIX");
         File localData = new File("tessdata");
-        if (localData.exists() && localData.isDirectory()) {
+        File linuxData = new File("/usr/share/tesseract-ocr/5/tessdata");
+
+        if (envTessData != null && !envTessData.isBlank() && new File(envTessData).isDirectory()) {
+            tesseract.setDatapath(envTessData);
+        } else if (localData.exists() && localData.isDirectory()) {
             tesseract.setDatapath(localData.getAbsolutePath());
+        } else if (linuxData.exists() && linuxData.isDirectory()) {
+            tesseract.setDatapath(linuxData.getAbsolutePath());
         } else {
             tesseract.setDatapath("C:\\Program Files\\Tesseract-OCR\\tessdata");
         }
+
         tesseract.setLanguage("eng");
         tesseract.setPageSegMode(ITessAPI.TessPageSegMode.PSM_SPARSE_TEXT);
         return tesseract;
