@@ -22,11 +22,22 @@ import java.util.regex.Pattern;
 @RequestMapping("/api/pdf")
 public class PdfController {
 
-    private static final Map<String, Pattern> PATTERNS = Map.of(
-            "EMAIL", Pattern.compile("[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}"),
-            "PHONE", Pattern.compile("(\\+91[-\\s]?)?[6-9]\\d{9}\\b"),
-            "AADHAAR", Pattern.compile("\\b\\d{4}[\\s-]\\d{4}[\\s-]\\d{4}\\b"),
-            "PAN", Pattern.compile("\\b[A-Z]{5}\\d{4}[A-Z]\\b")
+    private static final Map<String, Pattern> PATTERNS = new LinkedHashMap<>();
+    static {
+        PATTERNS.put("CARD", Pattern.compile("\\b(?:\\d[ -]*?){13,16}\\b"));
+        PATTERNS.put("EMAIL", Pattern.compile("[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}"));
+        PATTERNS.put("UPI", Pattern.compile("\\b[a-zA-Z0-9.\\-_]{2,256}@[a-zA-Z]{2,64}(?!\\.[a-zA-Z])\\b"));
+        PATTERNS.put("IFSC", Pattern.compile("\\b[A-Z]{4}0[A-Z0-9]{6}\\b"));
+        PATTERNS.put("PHONE", Pattern.compile("(\\+91[-\\s]?)?[6-9]\\d{9}\\b"));
+        PATTERNS.put("PAN", Pattern.compile("\\b[A-Z]{5}\\d{4}[A-Z]\\b"));
+        PATTERNS.put("AADHAAR", Pattern.compile("\\b\\d{4}[\\s-]\\d{4}[\\s-]\\d{4}\\b"));
+        PATTERNS.put("NAME_HONORIFIC", Pattern.compile("\\b(?:Mr|Mrs|Ms|Miss|Dr|Prof|Shri|Smt)\\.?[ \\t]+([A-Z][a-z]+(?:[ \\t]+[A-Z]\\.?)*(?:[ \\t]+[A-Z][a-z]+){0,2})\\b"));
+        PATTERNS.put("NAME_LABELED", Pattern.compile("(?i)\\b(?:full[ \\t]+name|name|patient(?:[ \\t]+name)?|applicant(?:[ \\t]+name)?|employee(?:[ \\t]+name)?|customer(?:[ \\t]+name)?|holder|s/o|d/o|w/o|c/o)[ \\t]*[:\\-][ \\t]*([A-Z][a-zA-Z]+(?:[ \\t]+[A-Z][a-zA-Z.]+){0,2})"));
+    }
+
+    private static final Set<String> NAME_STOP_WORDS = Set.of(
+            "email", "phone", "mobile", "address", "date", "signature",
+            "na", "not", "none", "null", "unknown", "pan", "aadhaar"
     );
 
     private final PdfRedactionService pdfRedactionService;
@@ -67,9 +78,12 @@ public class PdfController {
 
         int totalFindings = 0;
         for (Map.Entry<String, Pattern> entry : PATTERNS.entrySet()) {
-            String category = entry.getKey();
+            String rawKey = entry.getKey();
+            boolean isName = rawKey.startsWith("NAME_");
+            String category = isName ? "NAME" : rawKey;
+
             if (excluded.contains(category)) {
-                counts.put(category, 0);
+                counts.put(category, counts.getOrDefault(category, 0));
                 continue;
             }
 
@@ -77,8 +91,12 @@ public class PdfController {
             int count = 0;
             StringBuffer sb = new StringBuffer();
             while (matcher.find()) {
+                String matched = isName ? matcher.group(1) : matcher.group();
+                if (isName && NAME_STOP_WORDS.contains(matched.trim().toLowerCase(Locale.ROOT))) {
+                    matcher.appendReplacement(sb, Matcher.quoteReplacement(matcher.group()));
+                    continue;
+                }
                 count++;
-                String matched = matcher.group();
                 String replacement;
                 if ("PARTIAL".equalsIgnoreCase(format)) {
                     replacement = maskPartial(category, matched);
@@ -87,11 +105,20 @@ public class PdfController {
                 } else {
                     replacement = "[REDACTED]";
                 }
-                matcher.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+
+                if (isName) {
+                    String full = matcher.group();
+                    int relStart = matcher.start(1) - matcher.start();
+                    int relEnd = matcher.end(1) - matcher.start();
+                    String updated = full.substring(0, relStart) + replacement + full.substring(relEnd);
+                    matcher.appendReplacement(sb, Matcher.quoteReplacement(updated));
+                } else {
+                    matcher.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+                }
             }
             matcher.appendTail(sb);
             redactedText = sb.toString();
-            counts.put(category, count);
+            counts.put(category, counts.getOrDefault(category, 0) + count);
             totalFindings += count;
         }
 
@@ -118,7 +145,7 @@ public class PdfController {
         String originalFileName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "document.pdf";
         List<String> activeKeywords = excluded.contains("KEYWORD") ? Collections.emptyList() : customKeywords;
         byte[] cleanPdf = originalFileName.toLowerCase().endsWith(".pdf")
-                ? pdfRedactionService.redactPdfPreservingLayout(file.getBytes(), activeKeywords, excluded)
+                ? pdfRedactionService.redactPdfPreservingLayout(file.getBytes(), activeKeywords, excluded, format)
                 : pdfRedactionService.createCleanRedactedPdf(redactedText);
 
         String sha256 = pdfRedactionService.sha256Hex(cleanPdf);
@@ -246,10 +273,11 @@ public class PdfController {
             Map<String, Integer> counts = new LinkedHashMap<>();
             int total = 0;
             for (Map.Entry<String, Pattern> entry : PATTERNS.entrySet()) {
+                String category = entry.getKey().startsWith("NAME_") ? "NAME" : entry.getKey();
                 Matcher m = entry.getValue().matcher(text);
                 int c = 0;
                 while (m.find()) c++;
-                counts.put(entry.getKey(), c);
+                counts.put(category, counts.getOrDefault(category, 0) + c);
                 total += c;
             }
             Map<String, Object> report = new LinkedHashMap<>();
@@ -273,7 +301,8 @@ public class PdfController {
         if (text == null || text.isBlank()) return 0;
         int leaked = 0;
         for (Map.Entry<String, Pattern> entry : PATTERNS.entrySet()) {
-            if (excluded.contains(entry.getKey())) continue;
+            String category = entry.getKey().startsWith("NAME_") ? "NAME" : entry.getKey();
+            if (excluded.contains(category)) continue;
             Matcher m = entry.getValue().matcher(text);
             while (m.find()) leaked++;
         }
@@ -283,27 +312,35 @@ public class PdfController {
     private String maskPartial(String category, String value) {
         if (value == null || value.isBlank()) return "[REDACTED]";
 
-        if ("EMAIL".equals(category)) {
+        if ("EMAIL".equals(category) || "UPI".equals(category)) {
             int at = value.indexOf('@');
             if (at <= 1) return "X***" + (at >= 0 ? value.substring(at) : "");
             return value.charAt(0) + "***" + value.substring(at);
         }
 
+        if ("NAME".equals(category)) {
+            String[] parts = value.trim().split("\\s+");
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < parts.length; i++) {
+                if (i > 0) sb.append(' ');
+                String p = parts[i];
+                sb.append(p.length() <= 1 ? p + "*" : p.charAt(0) + "***");
+            }
+            return sb.toString();
+        }
+
+        String digits = value.replaceAll("\\D", "");
         if ("PHONE".equals(category)) {
-            String digits = value.replaceAll("\\D", "");
-            if (digits.length() < 4) return "XXXXXX";
-            return "XXXXXX" + digits.substring(digits.length() - 4);
+            return digits.length() < 4 ? "XXXXXX" : "XXXXXX" + digits.substring(digits.length() - 4);
         }
-
         if ("AADHAAR".equals(category)) {
-            String digits = value.replaceAll("\\D", "");
-            if (digits.length() < 4) return "XXXX XXXX XXXX";
-            return "XXXX XXXX " + digits.substring(digits.length() - 4);
+            return digits.length() < 4 ? "XXXX XXXX XXXX" : "XXXX XXXX " + digits.substring(digits.length() - 4);
         }
-
-        if ("PAN".equals(category)) {
-            if (value.length() < 4) return "XXXXX****X";
-            return "XXXXXX" + value.substring(value.length() - 4);
+        if ("CARD".equals(category)) {
+            return digits.length() < 4 ? "XXXX XXXX XXXX XXXX" : "XXXX XXXX XXXX " + digits.substring(digits.length() - 4);
+        }
+        if ("PAN".equals(category) || "IFSC".equals(category)) {
+            return value.length() < 4 ? "XXXXXX****" : "XXXXXX" + value.substring(value.length() - 4);
         }
 
         return "[REDACTED]";

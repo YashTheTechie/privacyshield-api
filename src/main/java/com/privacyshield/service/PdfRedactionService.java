@@ -23,7 +23,10 @@ import org.springframework.stereotype.Service;
 
 import javax.imageio.ImageIO;
 import java.awt.Color;
+import java.awt.Font;
+import java.awt.FontMetrics;
 import java.awt.Graphics2D;
+import java.awt.Shape;
 import java.awt.geom.Rectangle2D;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
@@ -57,10 +60,17 @@ public class PdfRedactionService {
     }
 
     public byte[] redactPdfPreservingLayout(byte[] inputPdfBytes, List<String> customKeywords) throws IOException {
-        return redactPdfPreservingLayout(inputPdfBytes, customKeywords, Collections.emptySet());
+        return redactPdfPreservingLayout(inputPdfBytes, customKeywords, Collections.emptySet(), "REDACTED");
     }
 
     public byte[] redactPdfPreservingLayout(byte[] inputPdfBytes, List<String> customKeywords, Set<String> excludedTypes) throws IOException {
+        return redactPdfPreservingLayout(inputPdfBytes, customKeywords, excludedTypes, "REDACTED");
+    }
+
+    public byte[] redactPdfPreservingLayout(byte[] inputPdfBytes,
+                                            List<String> customKeywords,
+                                            Set<String> excludedTypes,
+                                            String format) throws IOException {
         float dpi = 200f;
         float scale = dpi / 72f;
 
@@ -88,21 +98,23 @@ public class PdfRedactionService {
             for (int pageIndex = 0; pageIndex < original.getNumberOfPages(); pageIndex++) {
                 BufferedImage pageImage = renderer.renderImageWithDPI(pageIndex, dpi, ImageType.RGB);
                 Graphics2D g2d = pageImage.createGraphics();
-                g2d.setColor(Color.BLACK);
 
                 List<RedactionBox> boxes = boxesByPage.getOrDefault(pageIndex, Collections.emptyList());
                 for (RedactionBox item : boxes) {
                     String matched = item.matchedText() == null ? "" : item.matchedText().trim();
                     if (matched.matches("(?:\\d[ -]*?){13,16}") && !passesLuhn(matched)) continue;
                     if (matched.matches("\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}") && !Verhoeff.isValidAadhaar(matched)) continue;
-                    if (excluded.contains(classifyMatch(matched))) continue;
+
+                    String category = classifyMatch(matched);
+                    if (excluded.contains(category)) continue;
 
                     Rectangle2D box = item.rect();
                     int x = (int) Math.floor(box.getX() * scale);
                     int y = (int) Math.floor(box.getY() * scale);
                     int w = (int) Math.ceil(box.getWidth() * scale);
                     int h = (int) Math.ceil(box.getHeight() * scale);
-                    g2d.fillRect(x, y, w, h);
+
+                    drawRedactionBox(g2d, x, y, w, h, category, matched, format);
                 }
                 g2d.dispose();
 
@@ -120,6 +132,98 @@ public class PdfRedactionService {
             output.save(baos);
             return baos.toByteArray();
         }
+    }
+
+    private void drawRedactionBox(Graphics2D g2d, int x, int y, int w, int h,
+                                  String category, String matched, String format) {
+        int padX = 2;
+        int padY = 4;
+        int bx = Math.max(0, x - padX);
+        int by = Math.max(0, y - padY);
+        int bw = w + padX * 2;
+        int bh = h + padY * 2;
+
+        // CATEGORY mode: solid black bar only (no text inside)
+        if ("CATEGORY".equalsIgnoreCase(format)) {
+            g2d.setColor(Color.BLACK);
+            g2d.fillRect(bx, by, bw, bh);
+            return;
+        }
+
+        // PARTIAL and Uniform (REDACTED) modes: white background + black text
+        g2d.setColor(Color.WHITE);
+        g2d.fillRect(bx, by, bw, bh);
+
+        String label = formatReplacement(category, matched, format);
+        if (label.isEmpty() || bw <= 4 || bh <= 4) return;
+
+        Shape oldClip = g2d.getClip();
+        g2d.clipRect(bx, by, bw, bh);
+        g2d.setColor(Color.BLACK);
+
+        int fontSize = Math.max(9, (int) Math.floor(h * 0.85));
+        Font font = new Font("SansSerif", Font.PLAIN, fontSize);
+        g2d.setFont(font);
+        FontMetrics fm = g2d.getFontMetrics();
+
+        while (fontSize > 7 && fm.stringWidth(label) > Math.max(10, bw - 4)) {
+            fontSize--;
+            font = new Font("SansSerif", Font.PLAIN, fontSize);
+            g2d.setFont(font);
+            fm = g2d.getFontMetrics();
+        }
+
+        int textX = bx + 2;
+        int textY = by + ((bh - fm.getHeight()) / 2) + fm.getAscent();
+        g2d.drawString(label, textX, textY);
+        g2d.setClip(oldClip);
+    }
+
+    private String formatReplacement(String category, String value, String format) {
+        if ("PARTIAL".equalsIgnoreCase(format)) {
+            return maskPartial(category, value);
+        }
+        if ("CATEGORY".equalsIgnoreCase(format)) {
+            return "[" + category + "]";
+        }
+        return "******";
+    }
+
+    private String maskPartial(String category, String value) {
+        if (value == null || value.isBlank()) return "******";
+
+        if ("EMAIL".equals(category) || "UPI".equals(category)) {
+            int at = value.indexOf('@');
+            if (at <= 1) return "X***" + (at >= 0 ? value.substring(at) : "");
+            return value.charAt(0) + "***" + value.substring(at);
+        }
+
+        if ("NAME".equals(category)) {
+            String[] parts = value.trim().split("\\s+");
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < parts.length; i++) {
+                if (i > 0) sb.append(' ');
+                String p = parts[i];
+                sb.append(p.length() <= 1 ? p + "*" : p.charAt(0) + "***");
+            }
+            return sb.toString();
+        }
+
+        String digits = value.replaceAll("\\D", "");
+        if ("PHONE".equals(category)) {
+            return digits.length() < 4 ? "XXXXXX" : "XXXXXX" + digits.substring(digits.length() - 4);
+        }
+        if ("AADHAAR".equals(category)) {
+            return digits.length() < 4 ? "XXXX XXXX XXXX" : "XXXX XXXX " + digits.substring(digits.length() - 4);
+        }
+        if ("CARD".equals(category)) {
+            return digits.length() < 4 ? "XXXX XXXX XXXX XXXX" : "XXXX XXXX XXXX " + digits.substring(digits.length() - 4);
+        }
+        if ("PAN".equals(category) || "IFSC".equals(category)) {
+            return value.length() < 4 ? "XXXXXX****" : "XXXXXX" + value.substring(value.length() - 4);
+        }
+
+        return "******";
     }
 
     public byte[] redactManualBoxes(byte[] fileBytes, String fileName, String boxesJson) throws IOException {
