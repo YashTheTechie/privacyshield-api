@@ -21,6 +21,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -34,7 +35,14 @@ public class OcrService {
             "IFSC", Pattern.compile("\\b[A-Z]{4}[0O][A-Z0-9]{6}\\b"),
             "PHONE", Pattern.compile("(?:\\+91[-\\s]?)?[6-9]\\d{9}\\b"),
             "PAN", Pattern.compile("\\b[A-Z]{5}\\d{4}[A-Z]\\b"),
-            "AADHAAR", Pattern.compile("(?<!\\d[\\s-]?)\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}(?![\\s-]?\\d)")
+            "AADHAAR", Pattern.compile("(?<!\\d[\\s-]?)\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}(?![\\s-]?\\d)"),
+            "NAME_HONORIFIC", Pattern.compile("\\b(?:Mr|Mrs|Ms|Miss|Dr|Prof|Shri|Smt)\\.?\\s+([A-Z][a-z]+(?:\\s+[A-Z]\\.?)*(?:\\s+[A-Z][a-z]+){0,2})\\b"),
+            "NAME_LABELED", Pattern.compile("(?i)\\b(?:full\\s+name|name|patient(?:\\s+name)?|applicant(?:\\s+name)?|employee(?:\\s+name)?|customer(?:\\s+name)?|holder|s/o|d/o|w/o|c/o)\\s*[:\\-]\\s*([A-Z][a-zA-Z]+(?:\\s+[A-Z][a-zA-Z\\.]+){0,2})")
+    );
+
+    private static final Set<String> NAME_STOP_WORDS = Set.of(
+            "email", "phone", "mobile", "address", "date", "signature",
+            "na", "not", "none", "null", "unknown", "pan", "aadhaar"
     );
 
     private ITesseract createTesseract() {
@@ -141,15 +149,20 @@ public class OcrService {
             String lineText = lineBuilder.toString();
 
             for (Map.Entry<String, Pattern> entry : PATTERNS.entrySet()) {
-                String label = entry.getKey();
+                String rawLabel = entry.getKey();
+                boolean isNamePattern = rawLabel.startsWith("NAME_");
+                String label = isNamePattern ? "NAME" : rawLabel;
+
                 Matcher m = entry.getValue().matcher(lineText);
                 while (m.find()) {
-                    String matched = m.group().trim();
+                    String matched = (isNamePattern ? m.group(1) : m.group()).trim();
+                    if (isNamePattern && NAME_STOP_WORDS.contains(matched.toLowerCase())) continue;
                     if ("AADHAAR".equals(label) && !Verhoeff.isValidAadhaar(matched)) continue;
                     if ("CARD".equals(label) && !passesLuhn(matched)) continue;
 
-                    int matchStart = m.start();
-                    int matchEnd = m.end();
+                    int matchStart = isNamePattern ? m.start(1) : m.start();
+                    int matchEnd = isNamePattern ? m.end(1) : m.end();
+
                     Rectangle union = null;
                     for (int i = 0; i < row.size(); i++) {
                         int[] sp = spans.get(i);
